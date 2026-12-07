@@ -1,0 +1,36 @@
+name: Krypto-halytys
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Lähetä testiviesti"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: krypto-halytys
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tarkista markkina
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TEST: ${{ github.event.inputs.test == 'true' && '1' || '0' }}
+        run: |
+          export TELEGRAM_TOKEN="$(printf '%s' "$TELEGRAM_TOKEN" | tr -d '[:space:]')"
+          export TELEGRAM_CHAT_ID="$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -d '[:space:]')"
+          python3 check.py
+      - name: Tallenna tila
+        run: |
+          git config user.name "krypto-halytys"
+          git config user.email "krypto-halytys@users.noreply.github.com"
+          git add state.json || true
+          git diff --cached --quiet || (git commit -m "paivita tila" && git push)
