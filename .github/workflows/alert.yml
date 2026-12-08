@@ -1,0 +1,70 @@
+name: Krypto-halytys
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # ajetaan 15 min välein (UTC). Muuta tästä tahtia.
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Lähetä testiviesti"
+        type: boolean
+        default: false
+      backtest:
+        description: "Aja historiatesti (tulokset Telegramiin)"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: krypto-halytys
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tarkista markkina
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TEST: ${{ github.event.inputs.test == 'true' && '1' || '0' }}
+          MODE: ${{ github.event.inputs.backtest == 'true' && 'backtest' || '' }}
+          TIMEFRAMES: ${{ vars.TIMEFRAMES }}
+          MIN_SCORE: ${{ vars.MIN_SCORE }}
+          SOFT_SCORE: ${{ vars.SOFT_SCORE }}
+          SOFT_MAX_PER_DAY: ${{ vars.SOFT_MAX_PER_DAY }}
+          MAX_STOP_PCT: ${{ vars.MAX_STOP_PCT }}
+          MAX_EXT_ATR: ${{ vars.MAX_EXT_ATR }}
+          FUND_MAX: ${{ vars.FUND_MAX }}
+          BTC_FILTER: ${{ vars.BTC_FILTER }}
+          MIN_DAY_VOLUME: ${{ vars.MIN_DAY_VOLUME }}
+          DIRECTION: ${{ vars.DIRECTION }}
+          COINS_ONLY: ${{ vars.COINS_ONLY }}
+          COINS_SKIP: ${{ vars.COINS_SKIP }}
+          QUIET_HOURS: ${{ vars.QUIET_HOURS }}
+          TIMEZONE: ${{ vars.TIMEZONE }}
+          SUMMARY_HOUR: ${{ vars.SUMMARY_HOUR }}
+          FEE_PCT: ${{ vars.FEE_PCT }}
+          TRACK_HOURS: ${{ vars.TRACK_HOURS }}
+          BT_DAYS: ${{ vars.BT_DAYS }}
+          BT_COINS: ${{ vars.BT_COINS }}
+          BT_COMBOS: ${{ vars.BT_COMBOS }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          COMMANDS: ${{ vars.COMMANDS }}
+          NEWS: ${{ vars.NEWS }}
+          NEWS_MAX_PER_RUN: ${{ vars.NEWS_MAX_PER_RUN }}
+          NEWS_MAX_AGE_H: ${{ vars.NEWS_MAX_AGE_H }}
+          NEWS_KEYWORDS: ${{ vars.NEWS_KEYWORDS }}
+          NEWS_FEEDS: ${{ vars.NEWS_FEEDS }}
+        run: |
+          export TELEGRAM_TOKEN="$(printf '%s' "$TELEGRAM_TOKEN" | tr -d '[:space:]')"
+          export TELEGRAM_CHAT_ID="$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -d '[:space:]')"
+          export ANTHROPIC_API_KEY="$(printf '%s' "$ANTHROPIC_API_KEY" | tr -d '[:space:]')"
+          python3 check.py
+      - name: Tallenna tila
+        run: |
+          git config user.name "krypto-halytys"
+          git config user.email "krypto-halytys@users.noreply.github.com"
+          git add state.json alerts.json positions.json 2>/dev/null || true
+          git diff --cached --quiet || (git commit -m "paivita tila" && (git pull --rebase --autostash -q; git push))
