@@ -46,6 +46,7 @@ BTC_FILTER = env("BTC_FILTER", "on").lower() != "off"  # 3/4: ei BTC:tä vastaan
 MIN_DAY_VOLUME = num("MIN_DAY_VOLUME", 10_000_000)
 DIRECTION = env("DIRECTION", "both").lower()
 COINS_ONLY = {x.strip().upper() for x in env("COINS_ONLY").split(",") if x.strip()}
+COINS_EXTRA = {x.strip().upper() for x in env("COINS_EXTRA").split(",") if x.strip()}
 COINS_SKIP = {x.strip().upper() for x in env("COINS_SKIP").split(",") if x.strip()}
 QUIET_HOURS = env("QUIET_HOURS")
 TIMEZONE = env("TIMEZONE", "Europe/Helsinki")
@@ -606,7 +607,7 @@ def alert_text(h):
     return "\n".join(lines)
 
 
-def send_snapshot(hits, near, rejected, n):
+def send_snapshot(hits, near, rejected, n, allsc=None):
     """Lähettää Cloudflare-botille tilannekuvan nykyisistä signaaleista (jotta botilta voi kysyä niitä)."""
     url, sec = env("WORKER_URL").rstrip("/"), env("WEBHOOK_SECRET")
     if not url or not sec:
@@ -615,7 +616,7 @@ def send_snapshot(hits, near, rejected, n):
             "hits": [{"coin": h["coin"], "d": h["d"], "tier": h["tier"], "scores": h["scores"], "price": h["price"],
                       "stop": h["stop"], "tps": h["tps"], "fh": h["fh"], "oks": h["oks"], "warns": h["warns"]}
                      for h in hits.values()],
-            "near": near[:15], "rejected": rejected[:15]}
+            "near": near[:15], "rejected": rejected[:15], "coins": allsc or {}}
     try:
         req = urllib.request.Request(url + "/snapshot", data=json.dumps(snap).encode(),
                                      headers={"content-type": "application/json", "x-secret": sec,
@@ -654,8 +655,12 @@ def scan(token, chat, state, alerts, positions):
     cutoff = SOFT_SCORE if SOFT_SCORE > 0 else MIN_SCORE
     cutoff = min(cutoff, MIN_SCORE)
     coins = [u["name"] for u, c in zip(universe, ctxs)
-             if not u.get("isDelisted") and float(c.get("dayNtlVlm") or 0) >= MIN_DAY_VOLUME
-             and (not COINS_ONLY or u["name"].upper() in COINS_ONLY) and u["name"].upper() not in COINS_SKIP]
+             if not u.get("isDelisted") and u["name"].upper() not in COINS_SKIP
+             and ((float(c.get("dayNtlVlm") or 0) >= MIN_DAY_VOLUME and (not COINS_ONLY or u["name"].upper() in COINS_ONLY))
+                  or u["name"].upper() in COINS_EXTRA or u["name"].upper().split(":")[-1] in COINS_EXTRA)]
+    for x in sorted(COINS_EXTRA):
+        if not any(n.upper().split(":")[-1] == x for n in coins):
+            print(f"VAROITUS: lisäkolikkoa {x} ei löytynyt Hyperliquidista")
     print(f"Tarkistetaan {len(coins)} kolikkoa")
     order = sorted(set(TIMEFRAMES), key=lambda t: -DUR[t])
     btc = {}
@@ -666,7 +671,7 @@ def scan(token, chat, state, alerts, positions):
     except Exception as e:
         print("BTC-konteksti:", e)
 
-    hits, errors, near, rejected = {}, 0, [], []
+    hits, errors, near, rejected, allsc = {}, 0, [], [], {}
     for coin in coins:
         try:
             cache, scores, frames, d, anyex = {}, {}, {}, 0, False
@@ -681,6 +686,7 @@ def scan(token, chat, state, alerts, positions):
                 if (DIRECTION == "long" and d < 0) or (DIRECTION == "short" and d > 0):
                     break
                 scores[tf], frames[tf], anyex = s, cs, anyex or ex
+            allsc[coin] = {**scores, **({order[len(scores)]: s} if len(scores) < len(order) and s is not None else {})}
             if len(scores) != len(order):
                 if d and s is not None and len(scores) == len(order) - 1 and sign(s) == d and abs(s) >= 2:
                     near.append({"coin": coin, "d": d, "scores": dict(scores), "missing": order[len(scores)], "ms": s})
@@ -709,7 +715,7 @@ def scan(token, chat, state, alerts, positions):
             print(f"{coin}: {e}")
     if coins and errors > len(coins) / 2:
         sys.exit("Liian monta virhettä, tarkistus epäonnistui.")
-    send_snapshot(hits, near, rejected, len(coins))
+    send_snapshot(hits, near, rejected, len(coins), allsc)
 
     quiet, new_state = is_quiet(), {k: v for k, v in state.items() if k.startswith("_")}
     today = local_dt().date()
