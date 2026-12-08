@@ -12,6 +12,10 @@ on:
         description: "Aja historiatesti (tulokset Telegramiin)"
         type: boolean
         default: false
+      bt_days:
+        description: "Historiatestin pituus vuorokausina (1 = viimeiset 24 h, enintään 45)"
+        type: string
+        default: "1"
 permissions:
   contents: write
 concurrency:
@@ -46,11 +50,13 @@ jobs:
           SUMMARY_HOUR: ${{ vars.SUMMARY_HOUR }}
           FEE_PCT: ${{ vars.FEE_PCT }}
           TRACK_HOURS: ${{ vars.TRACK_HOURS }}
-          BT_DAYS: ${{ vars.BT_DAYS }}
+          BT_DAYS: ${{ github.event.inputs.bt_days || vars.BT_DAYS }}
           BT_COINS: ${{ vars.BT_COINS }}
           BT_COMBOS: ${{ vars.BT_COMBOS }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           AI_MODEL: ${{ vars.AI_MODEL }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           COMMANDS: ${{ vars.COMMANDS }}
           NEWS: ${{ vars.NEWS }}
           NEWS_MAX_PER_RUN: ${{ vars.NEWS_MAX_PER_RUN }}
@@ -60,6 +66,8 @@ jobs:
         run: |
           export TELEGRAM_TOKEN="$(printf '%s' "$TELEGRAM_TOKEN" | tr -d '[:space:]')"
           export TELEGRAM_CHAT_ID="$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -d '[:space:]')"
+          export WORKER_URL="$(printf '%s' "$WORKER_URL" | tr -d '[:space:]')"
+          export WEBHOOK_SECRET="$(printf '%s' "$WEBHOOK_SECRET" | tr -d '[:space:]')"
           export ANTHROPIC_API_KEY="$(printf '%s' "$ANTHROPIC_API_KEY" | tr -d '[:space:]')"
           python3 check.py
       - name: Tallenna tila
