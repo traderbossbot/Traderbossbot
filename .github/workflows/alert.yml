@@ -45,6 +45,7 @@ jobs:
           DIRECTION: ${{ vars.DIRECTION }}
           COINS_ONLY: ${{ vars.COINS_ONLY }}
           COINS_SKIP: ${{ vars.COINS_SKIP }}
+          COINS_EXTRA: ${{ vars.COINS_EXTRA }}
           QUIET_HOURS: ${{ vars.QUIET_HOURS }}
           TIMEZONE: ${{ vars.TIMEZONE }}
           SUMMARY_HOUR: ${{ vars.SUMMARY_HOUR }}
