@@ -618,9 +618,19 @@ def send_snapshot(hits, near, rejected, n):
             "near": near[:15], "rejected": rejected[:15]}
     try:
         req = urllib.request.Request(url + "/snapshot", data=json.dumps(snap).encode(),
-                                     headers={"content-type": "application/json", "x-secret": sec})
+                                     headers={"content-type": "application/json", "x-secret": sec,
+                                              "user-agent": "Mozilla/5.0 (krypto-halytys)"})
         with urllib.request.urlopen(req, timeout=20) as r:
             print("Tilannekuva lähetetty Cloudflareen:", r.status)
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            pass
+        hint = ("väärä salasana: WEBHOOK_SECRET ei ole sama GitHubissa ja Cloudflaressa" if "ei oikeutta" in body
+                else "Cloudflare esti pyynnön (ei Workerin oma vastaus)" if body else "")
+        print(f"Tilannekuvan lähetys epäonnistui: HTTP {e.code} {body!r} {hint}")
     except Exception as e:
         print("Tilannekuvan lähetys epäonnistui:", e)
 
