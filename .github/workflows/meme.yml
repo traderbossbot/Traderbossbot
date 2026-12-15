@@ -1,0 +1,45 @@
+name: Meemitutka
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # ajetaan 5 min välein (GitHub voi viivästyttää ajoja). Muuta tästä tahtia.
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: meemitutka
+  cancel-in-progress: false
+jobs:
+  tutka:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hae ja suodata meemikolikot
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          MEME: ${{ vars.MEME }}
+          MEME_MIN_LIQ: ${{ vars.MEME_MIN_LIQ }}
+          MEME_MIN_FDV: ${{ vars.MEME_MIN_FDV }}
+          MEME_MAX_FDV: ${{ vars.MEME_MAX_FDV }}
+          MEME_MIN_AGE_MIN: ${{ vars.MEME_MIN_AGE_MIN }}
+          MEME_MAX_AGE_H: ${{ vars.MEME_MAX_AGE_H }}
+          MEME_MIN_BUYERS: ${{ vars.MEME_MIN_BUYERS }}
+          MEME_MAX_H1: ${{ vars.MEME_MAX_H1 }}
+          MEME_MIN_VOL_LIQ: ${{ vars.MEME_MIN_VOL_LIQ }}
+          MEME_MAX_VOL_LIQ: ${{ vars.MEME_MAX_VOL_LIQ }}
+          MEME_MAX_PER_RUN: ${{ vars.MEME_MAX_PER_RUN }}
+        run: |
+          export TELEGRAM_TOKEN="$(printf '%s' "$TELEGRAM_TOKEN" | tr -d '[:space:]')"
+          export TELEGRAM_CHAT_ID="$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -d '[:space:]')"
+          export WORKER_URL="$(printf '%s' "$WORKER_URL" | tr -d '[:space:]')"
+          export WEBHOOK_SECRET="$(printf '%s' "$WEBHOOK_SECRET" | tr -d '[:space:]')"
+          python3 meme.py
+      - name: Tallenna tila
+        run: |
+          git config user.name "krypto-halytys"
+          git config user.email "krypto-halytys@users.noreply.github.com"
+          git add meme_state.json 2>/dev/null || true
+          git diff --cached --quiet || (git commit -m "meemitila" && (git pull --rebase --autostash -q; git push))
