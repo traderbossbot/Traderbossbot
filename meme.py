@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Meemitutka (Solana): hakee uusia kolikoita, suodattaa ne ja lähettää hälytyksen Telegramiin.
+
+Ajetaan GitHub Actionsissa (meme.yml) 5 min välein. Vain Pythonin vakiokirjasto.
+Tila: meme_state.json (jo ilmoitetut kolikot). Raportti lähetetään myös Cloudflare-botille (/meme-komento).
+"""
+import json, os, sys, time, urllib.error, urllib.request
+from datetime import datetime, timezone
+
+STATE_FILE = "meme_state.json"
+UA = "Mozilla/5.0 (krypto-meemitutka)"
+
+
+def env(name, default=""):
+    v = (os.environ.get(name) or "").strip()
+    return v if v else default
+
+
+def num(name, default):
+    try:
+        return float(env(name, str(default)))
+    except ValueError:
+        sys.exit(f"Asetus {name} ei ole luku.")
+
+
+CFG = {
+    "min_liq": num("MEME_MIN_LIQ", 30000), "min_fdv": num("MEME_MIN_FDV", 100000), "max_fdv": num("MEME_MAX_FDV", 30e6),
+    "min_age": num("MEME_MIN_AGE_MIN", 30), "max_age": num("MEME_MAX_AGE_H", 48) * 60, "min_buyers": num("MEME_MIN_BUYERS", 60),
+    "max_h1": num("MEME_MAX_H1", 150), "min_vol_liq": num("MEME_MIN_VOL_LIQ", 0.3), "max_vol_liq": num("MEME_MAX_VOL_LIQ", 25),
+    "max_alerts": int(num("MEME_MAX_PER_RUN", 3)),
+}
+GT = "https://api.geckoterminal.com/api/v2/networks/solana"
+DEX = "https://api.dexscreener.com"
+
+
+def get_json(url, accept="application/json", retries=3):
+    last = None
+    for i in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"accept": accept, "user-agent": UA})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            last = f"HTTP {e.code} ({url.split('/')[2]})"
+            if e.code == 429 or e.code >= 500:
+                time.sleep(3 * (i + 1))
+                continue
+            break
+        except Exception as e:
+            last = f"{type(e).__name__} ({url.split('/')[2]})"
+            time.sleep(2 * (i + 1))
+    raise RuntimeError(last or "tuntematon virhe")
+
+
+def post_json(url, payload, headers=None):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"content-type": "application/json", "user-agent": UA, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return r.status
+
+
+def fl(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def iso_ts(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return time.time()
+
+
+# ---------------------------------------------------------------- lähteet
+def from_gecko(p):
+    a, rel = p.get("attributes") or {}, p.get("relationships") or {}
+    bid = (((rel.get("base_token") or {}).get("data")) or {}).get("id", "")
+    tx = ((a.get("transactions") or {}).get("h1")) or {}
+    pc, vol = a.get("price_change_percentage") or {}, a.get("volume_usd") or {}
+    name = str(a.get("name") or "?")
+    if name.upper().endswith("/ SOL"):
+        name = name[:-5].strip()
+    return {"mint": bid.replace("solana_", ""), "pool": a.get("address"), "name": name, "src": "gecko",
+            "age": (time.time() - iso_ts(a.get("pool_created_at"))) / 60, "liq": fl(a.get("reserve_in_usd")),
+            "fdv": fl(a.get("fdv_usd") or a.get("market_cap_usd")), "vol1": fl(vol.get("h1")),
+            "buys": fl(tx.get("buys")), "sells": fl(tx.get("sells")),
+            "buyers": fl(tx["buyers"]) if tx.get("buyers") is not None else None,
+            "sellers": fl(tx["sellers"]) if tx.get("sellers") is not None else None,
+            "ch1": fl(pc.get("h1")), "ch6": fl(pc.get("h6")), "ch24": fl(pc.get("h24")), "links": None}
+
+
+def from_dex(p):
+    inf = p.get("info") or {}
+    tx = ((p.get("txns") or {}).get("h1")) or {}
+    pc, vol = p.get("priceChange") or {}, p.get("volume") or {}
+    links = {"web": [x.get("url") for x in inf.get("websites", []) if x.get("url")][:2],
+             "soc": [(str(x.get("type") or "link"), x.get("url")) for x in inf.get("socials", []) if x.get("url")][:4]}
+    return {"mint": (p.get("baseToken") or {}).get("address"), "pool": p.get("pairAddress"),
+            "name": (p.get("baseToken") or {}).get("symbol") or "?", "src": "dex",
+            "age": (time.time() - fl(p.get("pairCreatedAt")) / 1000) / 60 if p.get("pairCreatedAt") else 0,
+            "liq": fl((p.get("liquidity") or {}).get("usd")), "fdv": fl(p.get("fdv") or p.get("marketCap")),
+            "vol1": fl(vol.get("h1")), "buys": fl(tx.get("buys")), "sells": fl(tx.get("sells")), "buyers": None, "sellers": None,
+            "ch1": fl(pc.get("h1")), "ch6": fl(pc.get("h6")), "ch24": fl(pc.get("h24")), "links": links}
+
+
+def discover(errs):
+    pools = {}
+    for url in (f"{GT}/new_pools?page=1", f"{GT}/new_pools?page=2", f"{GT}/trending_pools?duration=1h"):
+        try:
+            for p in (get_json(url, "application/json;version=20230302").get("data") or []):
+                i = from_gecko(p)
+                if i["mint"] and i["mint"] not in pools:
+                    pools[i["mint"]] = i
+        except Exception as e:
+            errs.append(str(e))
+        time.sleep(1.5)
+    mints = []
+    for url in (f"{DEX}/token-profiles/latest/v1", f"{DEX}/token-boosts/latest/v1"):
+        try:
+            for x in get_json(url):
+                m = x.get("tokenAddress")
+                if x.get("chainId") == "solana" and m and m not in pools and m not in mints:
+                    mints.append(m)
+        except Exception as e:
+            errs.append(str(e))
+    if mints:
+        try:
+            best = {}
+            for p in get_json(f"{DEX}/tokens/v1/solana/{','.join(mints[:30])}"):
+                m = (p.get("baseToken") or {}).get("address")
+                if m and p.get("chainId") == "solana" and fl((p.get("liquidity") or {}).get("usd")) >= fl((best.get(m) or {}).get("_liq")):
+                    best[m] = {**p, "_liq": fl((p.get("liquidity") or {}).get("usd"))}
+            for m, p in best.items():
+                pools[m] = from_dex(p)
+        except Exception as e:
+            errs.append(str(e))
+    return list(pools.values())
+
+
+# ---------------------------------------------------------------- suodatus
+def evaluate(i):
+    c, why = CFG, []
+    if not i["mint"] or not i["pool"]:
+        why.append("tiedot puuttuvat")
+    if i["age"] < c["min_age"]:
+        why.append(f"liian uusi ({round(i['age'])} min, väh. {c['min_age']:.0f})")
+    if i["age"] > c["max_age"]:
+        why.append("liian vanha")
+    if i["liq"] < c["min_liq"]:
+        why.append(f"likviditeetti {i['liq'] / 1000:.0f}k $ alle {c['min_liq'] / 1000:.0f}k")
+    if i["fdv"] < c["min_fdv"] or i["fdv"] > c["max_fdv"]:
+        why.append(f"FDV {i['fdv'] / 1e6:.2f} milj. $ rajojen ulkopuolella")
+    if i["buyers"] is None:
+        if i["buys"] + i["sells"] < c["min_buyers"] * 3:
+            why.append(f"kauppoja 1h vain {i['buys'] + i['sells']:.0f}")
+    elif i["buyers"] < c["min_buyers"]:
+        why.append(f"ostajia 1h vain {i['buyers']:.0f}")
+    if i["buys"] < i["sells"] * 0.8:
+        why.append("myyntipainetta (ostoja selvästi vähemmän kuin myyntejä)")
+    vl = i["vol1"] / i["liq"] if i["liq"] else 0
+    if vl < c["min_vol_liq"]:
+        why.append("volyymi pieni likviditeettiin nähden")
+    if vl > c["max_vol_liq"]:
+        why.append("volyymi epäilyttävän suuri likviditeettiin nähden")
+    if i["ch1"] > c["max_h1"]:
+        why.append(f"jo noussut {i['ch1']:.0f} % tunnissa (myöhäistä)")
+    if i["ch1"] < -30:
+        why.append("laskussa")
+    return why
+
+
+def rugcheck(mint):
+    j = get_json(f"https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary", retries=2)
+    risks = j.get("risks") or []
+    return {"danger": [x.get("name") for x in risks if x.get("level") == "danger"],
+            "warn": [x.get("name") for x in risks if x.get("level") == "warn"]}
+
+
+def dex_links(mint):
+    j = get_json(f"{DEX}/tokens/v1/solana/{mint}", retries=2)
+    for p in j if isinstance(j, list) else []:
+        if p.get("info"):
+            return from_dex(p)["links"]
+    return {"web": [], "soc": []}
+
+
+# ---------------------------------------------------------------- viestit
+def age_txt(m):
+    return f"{m:.0f} min" if m < 120 else (f"{m / 60:.1f} h" if m < 2880 else f"{m / 1440:.1f} pv")
+
+
+def big(x):
+    return f"{x / 1e6:.2f} milj. $" if x >= 1e6 else f"{x / 1000:.0f}k $"
+
+
+def sg(x):
+    return f"{'+' if x >= 0 else ''}{x:.0f} %"
+
+
+def alert_text(i, rc, lk):
+    if rc is None:
+        sec = "⚠ Turvatarkistus (RugCheck) ei onnistunut: tarkista itse ennen ostoa."
+    elif rc["warn"]:
+        sec = "Turva (RugCheck): ei vakavia varoituksia. Huomioitavaa: " + ", ".join(rc["warn"][:4])
+    else:
+        sec = "Turva (RugCheck): ei vakavia varoituksia."
+    if lk and (lk["web"] or lk["soc"]):
+        links = "Projektin linkit (tarkista itse X-tilin ikä, seuraajat ja kommentit):\n" + "\n".join(
+            ["Sivu: " + u for u in lk["web"]] + [f"{t}: {u}" for t, u in lk["soc"]])
+    else:
+        links = "Linkkejä ei ole ilmoitettu DexScreenerissä. Etsi projektin X-tili itse nimellä."
+    trades = f"Ostoja/myyntejä 1h: {i['buys']:.0f}/{i['sells']:.0f}"
+    if i["buyers"] is not None:
+        trades += f" · ostajia {i['buyers']:.0f}, myyjiä {i['sellers']:.0f}"
+    return "\n".join([
+        f"🧪 MEEMITUTKA (Solana): {i['name']} · ikä {age_txt(i['age'])}", "Aikainen havainto, ei ostosuositus.", "",
+        f"Likviditeetti {big(i['liq'])} · FDV {big(i['fdv'])} · volyymi 1h {big(i['vol1'])}", trades,
+        f"Hinta: 1h {sg(i['ch1'])}, 6h {sg(i['ch6'])}, 24h {sg(i['ch24'])}", sec, links, "",
+        "Osoite (kopioi fomon tai Phantomin hakuun):", i["mint"], "",
+        f"Kaavio: https://dexscreener.com/solana/{i['pool']}", f"Turva: https://rugcheck.xyz/tokens/{i['mint']}", "",
+        "Muista: suurin osa uusista meemikolikoista menee nollaan. Käytä vain summa, jonka voit menettää, ja päätä ulosmenosääntö etukäteen."])
+
+
+def tg(text):
+    token, chat = env("TELEGRAM_TOKEN"), env("TELEGRAM_CHAT_ID")
+    post_json(f"https://api.telegram.org/bot{token}/sendMessage", {"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True})
+
+
+def report(allp, passed, sent, rej, errs, last):
+    lines = ["🧪 Meemitutka (GitHub-skanneri)", f"Haettu {len(allp)} poolia Solanalta, {len(passed)} läpäisi lukuihin perustuvat suodattimet."]
+    if errs:
+        lines.append("⚠ Hakuvirheet: " + "; ".join(sorted(set(errs))[:3]))
+    if sent:
+        lines += ["", "Hälytetyt tällä ajolla / läpäisseet:"] + [f"• {i['name']} ({age_txt(i['age'])}, liq {big(i['liq'])}) {i['mint']}" for i in sent]
+    if rej:
+        lines += ["", "Hylätty turvatarkistuksessa:"] + [f"• {i['name']}: {why}" for i, why in rej]
+    cnt = {}
+    for i in allp:
+        for w in evaluate(i):
+            k = "".join("#" if ch.isdigit() else ch for ch in w)[:40]
+            cnt[k] = cnt.get(k, 0) + 1
+    if cnt:
+        lines += ["", "Yleisimmät hylkäyssyyt:"] + [f"• {k}: {n} kpl" for k, n in sorted(cnt.items(), key=lambda kv: -kv[1])[:5]]
+    if last:
+        lines += ["", "Viimeisimmät hälytykset:"] + [f"• {x['name']} {x['mint']}" for x in last[:5]]
+    c = CFG
+    lines += ["", f"Rajat: likviditeetti väh. {c['min_liq'] / 1000:.0f}k $, ikä väh. {c['min_age']:.0f} min, ostajia 1h väh. {c['min_buyers']:.0f}, 1h nousu enintään {c['max_h1']:.0f} %."]
+    return "\n".join(lines)
+
+
+def push_report(text):
+    url, sec = env("WORKER_URL").rstrip("/"), env("WEBHOOK_SECRET")
+    if not url or not sec:
+        return
+    try:
+        post_json(url + "/memesnap", {"t": int(time.time()), "text": text}, {"x-secret": sec})
+        print("Meemiraportti lähetetty Cloudflareen")
+    except Exception as e:
+        print("Meemiraportin lähetys epäonnistui:", e)
+
+
+# ---------------------------------------------------------------- pääohjelma
+def main():
+    if env("MEME").lower() == "off":
+        print("MEME=off, ei ajeta.")
+        return
+    if not env("TELEGRAM_TOKEN") or not env("TELEGRAM_CHAT_ID"):
+        sys.exit("TELEGRAM_TOKEN ja TELEGRAM_CHAT_ID puuttuvat.")
+    try:
+        st = json.load(open(STATE_FILE))
+    except (OSError, ValueError):
+        st = {}
+    before = json.dumps(st, sort_keys=True)
+    seen, last, now = st.get("seen", {}), st.get("last", []), time.time()
+    errs = []
+    allp = discover(errs)
+    print(f"Haettu {len(allp)} poolia, virheitä {len(errs)}: {errs[:3]}")
+    passed = sorted([i for i in allp if not evaluate(i)], key=lambda i: -(i["buyers"] if i["buyers"] is not None else i["buys"] / 2.5))
+    sent, rej = [], []
+    for i in passed:
+        if i["mint"] in seen or len(sent) >= CFG["max_alerts"]:
+            continue
+        try:
+            rc = rugcheck(i["mint"])
+        except Exception as e:
+            print("RugCheck:", e)
+            rc = None
+        if rc and rc["danger"]:
+            rej.append((i, "RugCheck: " + ", ".join(rc["danger"])))
+            seen[i["mint"]] = now
+            continue
+        lk = i["links"]
+        if lk is None:
+            try:
+                lk = dex_links(i["mint"])
+            except Exception as e:
+                print("Linkit:", e)
+        try:
+            tg(alert_text(i, rc, lk))
+            seen[i["mint"]] = now
+            sent.append(i)
+            last.insert(0, {"t": int(now), "name": i["name"], "mint": i["mint"]})
+            print("Hälytys:", i["name"], i["mint"])
+        except Exception as e:
+            print("Telegram epäonnistui:", e)
+    st = {"seen": {k: v for k, v in seen.items() if now - v < 72 * 3600}, "last": last[:8]}
+    if json.dumps(st, sort_keys=True) != before:
+        json.dump(st, open(STATE_FILE, "w"))
+    push_report(report(allp, passed, sent, rej, errs, st["last"]))
+
+
+if __name__ == "__main__":
+    main()
