@@ -265,6 +265,10 @@ def one_line(i):
     return f"{i['name']} · {age_txt(i['age'])} · likv. {big(i['liq'])} · arvo {big(i['fdv'])} · {n} (1h)"
 
 
+def detail(i):
+    return [f"   Osoite: {i['mint']}", f"   Kaavio: https://dexscreener.com/solana/{i['pool']}"]
+
+
 def report(allp, passed, sent, rej, errs, last):
     c = CFG
     lines = ["🧪 MEEMITUTKA – tilanne", f"Tarkistettu {len(allp)} uutta Solana-kolikkoa.",
@@ -272,7 +276,7 @@ def report(allp, passed, sent, rej, errs, last):
     if errs:
         lines.append("⚠ Hakuvirheet: " + "; ".join(sorted(set(errs))[:3]))
     if sent:
-        lines += ["", "✅ Hälytetty tällä ajolla:"] + [f"• {one_line(i)}" for i in sent]
+        lines += ["", "✅ Hälytetty tällä ajolla:"] + sum([[f"• {one_line(i)}"] + detail(i) for i in sent], [])
     if rej:
         lines += ["", "🚫 Hylätty turvatarkistuksessa:"] + [f"• {i['name']}: {why}" for i, why in rej]
     cnt, near = {}, []
@@ -289,7 +293,7 @@ def report(allp, passed, sent, rej, errs, last):
         near.sort(key=lambda x: (x[0], x[1]))
         lines += ["", "👀 Melkein läpi (puuttui vain tämä):"]
         for _, _, i, r in near[:4]:
-            lines += [f"• {one_line(i)}", f"   ✗ {', '.join(r)}"]
+            lines += [f"• {one_line(i)}", f"   ✗ {', '.join(r)}"] + detail(i)
     if last:
         lines += ["", "Viimeisimmät hälytykset:"] + [f"• {x['name']}" for x in last[:5]]
     lines += ["", "Nykyiset rajat:",
