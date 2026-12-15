@@ -24,7 +24,7 @@ def num(name, default):
 
 
 CFG = {
-    "min_liq": num("MEME_MIN_LIQ", 30000), "min_fdv": num("MEME_MIN_FDV", 100000), "max_fdv": num("MEME_MAX_FDV", 30e6),
+    "min_liq": num("MEME_MIN_LIQ", 12000), "min_fdv": num("MEME_MIN_FDV", 30000), "max_fdv": num("MEME_MAX_FDV", 30e6),
     "min_age": num("MEME_MIN_AGE_MIN", 30), "max_age": num("MEME_MAX_AGE_H", 48) * 60, "min_buyers": num("MEME_MIN_BUYERS", 60),
     "max_h1": num("MEME_MAX_H1", 150), "min_vol_liq": num("MEME_MIN_VOL_LIQ", 0.3), "max_vol_liq": num("MEME_MAX_VOL_LIQ", 25),
     "max_alerts": int(num("MEME_MAX_PER_RUN", 3)),
@@ -84,7 +84,7 @@ def from_gecko(p):
         name = name[:-5].strip()
     return {"mint": bid.replace("solana_", ""), "pool": a.get("address"), "name": name, "src": "gecko",
             "age": (time.time() - iso_ts(a.get("pool_created_at"))) / 60, "liq": fl(a.get("reserve_in_usd")),
-            "fdv": fl(a.get("fdv_usd") or a.get("market_cap_usd")), "vol1": fl(vol.get("h1")),
+            "fdv": fl(a.get("fdv_usd") or a.get("market_cap_usd")), "vol1": fl(vol.get("h1")), "vol24": fl(vol.get("h24")),
             "buys": fl(tx.get("buys")), "sells": fl(tx.get("sells")),
             "buyers": fl(tx["buyers"]) if tx.get("buyers") is not None else None,
             "sellers": fl(tx["sellers"]) if tx.get("sellers") is not None else None,
@@ -101,7 +101,7 @@ def from_dex(p):
             "name": (p.get("baseToken") or {}).get("symbol") or "?", "src": "dex",
             "age": (time.time() - fl(p.get("pairCreatedAt")) / 1000) / 60 if p.get("pairCreatedAt") else 0,
             "liq": fl((p.get("liquidity") or {}).get("usd")), "fdv": fl(p.get("fdv") or p.get("marketCap")),
-            "vol1": fl(vol.get("h1")), "buys": fl(tx.get("buys")), "sells": fl(tx.get("sells")), "buyers": None, "sellers": None,
+            "vol1": fl(vol.get("h1")), "vol24": fl(vol.get("h24")), "buys": fl(tx.get("buys")), "sells": fl(tx.get("sells")), "buyers": None, "sellers": None,
             "ch1": fl(pc.get("h1")), "ch6": fl(pc.get("h6")), "ch24": fl(pc.get("h24")), "links": links}
 
 
@@ -179,11 +179,47 @@ def rugcheck(mint):
 
 
 def dex_links(mint):
-    j = get_json(f"{DEX}/tokens/v1/solana/{mint}", retries=2)
-    for p in j if isinstance(j, list) else []:
-        if p.get("info"):
-            return from_dex(p)["links"]
-    return {"web": [], "soc": []}
+    """Hakee projektin sivun ja sosiaalisen median: DexScreener, sitten GeckoTerminal, sitten pump.fun."""
+    web, soc = [], []
+
+    def add(w, kind, url):
+        if url and url.startswith("http") and url not in [x[1] for x in soc] and url not in web:
+            (web if w else soc).append(url if w else (kind, url))
+
+    try:
+        j = get_json(f"{DEX}/tokens/v1/solana/{mint}", retries=2)
+        for p in j if isinstance(j, list) else []:
+            inf = p.get("info") or {}
+            for x in inf.get("websites", []):
+                add(True, "", x.get("url"))
+            for x in inf.get("socials", []):
+                add(False, str(x.get("type") or "link"), x.get("url"))
+            if web or soc:
+                break
+    except Exception as e:
+        print("DexScreener-linkit:", e)
+    if not (web and soc):
+        try:
+            a = (get_json(f"{GT}/tokens/{mint}/info", "application/json;version=20230302", retries=2).get("data") or {}).get("attributes") or {}
+            for u in a.get("websites") or []:
+                add(True, "", u)
+            if a.get("twitter_handle"):
+                add(False, "twitter", "https://x.com/" + str(a["twitter_handle"]).lstrip("@"))
+            if a.get("telegram_handle"):
+                add(False, "telegram", "https://t.me/" + str(a["telegram_handle"]).lstrip("@"))
+            if a.get("discord_url"):
+                add(False, "discord", a["discord_url"])
+        except Exception as e:
+            print("Gecko-linkit:", e)
+    if not (web and soc) and mint.endswith("pump"):
+        try:
+            j = get_json(f"https://frontend-api-v3.pump.fun/coins/{mint}", retries=1)
+            add(True, "", j.get("website"))
+            add(False, "twitter", j.get("twitter"))
+            add(False, "telegram", j.get("telegram"))
+        except Exception as e:
+            print("pump.fun-linkit:", e)
+    return {"web": web[:2], "soc": soc[:4]}
 
 
 # ---------------------------------------------------------------- viestit
@@ -199,6 +235,30 @@ def sg(x):
     return f"{'+' if x >= 0 else ''}{x:.0f} %"
 
 
+def warnings(i, rc):
+    w = []
+    if i["fdv"] < 100000:
+        w.append("Hyvin pieni kolikko: hinta heiluu helposti ja ulosmeno voi olla vaikea.")
+    if i["liq"] < 20000:
+        w.append(f"Ohut likviditeetti ({i['liq'] / 1000:.0f}k $): jo pieni myynti laskee hintaa paljon.")
+    if i["ch1"] > 100:
+        w.append(f"Noussut {i['ch1']:.0f} % tunnissa: sisäänmeno on jo myöhäinen.")
+    if i["ch24"] > 500:
+        w.append(f"Noussut {i['ch24']:.0f} % vuorokaudessa: iso osa noususta on jo tehty.")
+    vl = i["vol1"] / i["liq"] if i["liq"] else 0
+    if vl > 10:
+        w.append(f"Tunnin kauppa {vl:.0f}-kertainen likviditeettiin nähden: vilkasta, voi olla botteja.")
+    if i.get("vol24") and i["fdv"] and i["vol24"] / i["fdv"] > 20:
+        w.append(f"24 h volyymi {big(i['vol24'])} on {i['vol24'] / i['fdv']:.0f}-kertainen arvoon nähden: epäilyttävän paljon kauppaa.")
+    if i["buys"] < i["sells"]:
+        w.append("Myyntejä on enemmän kuin ostoja viimeisen tunnin aikana.")
+    if rc:
+        for n in rc["warn"]:
+            if any(k in n.lower() for k in ("holder", "owner", "creator", "insider", "unlocked")):
+                w.append(f"RugCheck varoittaa: {n} (omistus keskittynyt tai likviditeetti irrotettavissa).")
+    return w
+
+
 def alert_text(i, rc, lk):
     if rc is None:
         sec = "⚠ Turvatarkistus (RugCheck) ei onnistunut: tarkista itse ennen ostoa."
@@ -206,16 +266,23 @@ def alert_text(i, rc, lk):
         sec = "Turva (RugCheck): ei vakavia varoituksia. Huomioitavaa: " + ", ".join(rc["warn"][:4])
     else:
         sec = "Turva (RugCheck): ei vakavia varoituksia."
+    has_x = bool(lk) and any("x.com" in u or "twitter.com" in u for _, u in lk["soc"])
+    srch = f"X-haku osoitteella (näet kuka kolikosta puhuu): https://x.com/search?q={i['mint']}"
     if lk and (lk["web"] or lk["soc"]):
         links = "Projektin linkit (tarkista itse X-tilin ikä, seuraajat ja kommentit):\n" + "\n".join(
             ["Sivu: " + u for u in lk["web"]] + [f"{t}: {u}" for t, u in lk["soc"]])
+        if not has_x:
+            links += "\nX-tiliä ei ilmoitettu: " + srch
     else:
-        links = "Linkkejä ei ole ilmoitettu DexScreenerissä. Etsi projektin X-tili itse nimellä."
+        links = ("⚠ Sivua tai X-tiliä ei löytynyt mistään lähteestä (ei välttämättä huono merkki tuoreessa kolikossa, mutta tarkista).\n"
+                 + srch)
     trades = f"Ostoja/myyntejä 1h: {i['buys']:.0f}/{i['sells']:.0f}"
     if i["buyers"] is not None:
         trades += f" · ostajia {i['buyers']:.0f}, myyjiä {i['sellers']:.0f}"
+    ws = warnings(i, rc)
+    wtxt = ["⚠ Huomioitavaa:"] + [f"• {x}" for x in ws] + [""] if ws else []
     return "\n".join([
-        f"🧪 MEEMITUTKA (Solana): {i['name']} · ikä {age_txt(i['age'])}", "Aikainen havainto, ei ostosuositus.", "",
+        f"🧪 MEEMITUTKA (Solana): {i['name']} · ikä {age_txt(i['age'])}", "Aikainen havainto, ei ostosuositus.", "", *wtxt,
         f"Likviditeetti {big(i['liq'])} · FDV {big(i['fdv'])} · volyymi 1h {big(i['vol1'])}", trades,
         f"Hinta: 1h {sg(i['ch1'])}, 6h {sg(i['ch6'])}, 24h {sg(i['ch24'])}", sec, links, "",
         "Osoite (kopioi fomon tai Phantomin hakuun):", i["mint"], "",
@@ -293,7 +360,14 @@ def report(allp, passed, sent, rej, errs, last):
         near.sort(key=lambda x: (x[0], x[1]))
         lines += ["", "👀 Melkein läpi (puuttui vain tämä):"]
         for _, _, i, r in near[:4]:
-            lines += [f"• {one_line(i)}", f"   ✗ {', '.join(r)}"] + detail(i)
+            try:
+                lk = dex_links(i["mint"])
+            except Exception:
+                lk = {"web": [], "soc": []}
+            ext = [f"   Sivu: {u}" for u in lk["web"]] + [f"   {t}: {u}" for t, u in lk["soc"]]
+            if not ext:
+                ext = [f"   Linkkejä ei löytynyt. X-haku: https://x.com/search?q={i['mint']}"]
+            lines += [f"• {one_line(i)}", f"   ✗ {', '.join(r)}"] + ext + detail(i)
     if last:
         lines += ["", "Viimeisimmät hälytykset:"] + [f"• {x['name']}" for x in last[:5]]
     lines += ["", "Nykyiset rajat:",
@@ -347,7 +421,7 @@ def main():
             seen[i["mint"]] = now
             continue
         lk = i["links"]
-        if lk is None:
+        if lk is None or not (lk["web"] or lk["soc"]):
             try:
                 lk = dex_links(i["mint"])
             except Exception as e:
