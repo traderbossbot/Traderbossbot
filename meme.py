@@ -228,25 +228,76 @@ def tg(text):
     post_json(f"https://api.telegram.org/bot{token}/sendMessage", {"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True})
 
 
+def reasons(i):
+    """Palauttaa hylkäysperusteet lyhyinä, vakioituina tunnisteina."""
+    c, r = CFG, []
+    if not i["mint"] or not i["pool"]:
+        r.append("tiedot")
+    if i["age"] < c["min_age"]:
+        r.append("liian uusi")
+    if i["age"] > c["max_age"]:
+        r.append("liian vanha")
+    if i["liq"] < c["min_liq"]:
+        r.append("likviditeetti liian pieni")
+    if i["fdv"] < c["min_fdv"]:
+        r.append("arvo (FDV) liian pieni")
+    if i["fdv"] > c["max_fdv"]:
+        r.append("arvo (FDV) liian suuri")
+    n = i["buyers"] if i["buyers"] is not None else (i["buys"] + i["sells"]) / 3
+    if n < c["min_buyers"]:
+        r.append("liian vähän ostajia")
+    if i["buys"] < i["sells"] * 0.8:
+        r.append("myyntipainetta")
+    vl = i["vol1"] / i["liq"] if i["liq"] else 0
+    if vl < c["min_vol_liq"]:
+        r.append("kauppaa liian vähän")
+    if vl > c["max_vol_liq"]:
+        r.append("kauppa epäilyttävän vilkasta")
+    if i["ch1"] > c["max_h1"]:
+        r.append("jo noussut liikaa")
+    if i["ch1"] < -30:
+        r.append("laskussa")
+    return r
+
+
+def one_line(i):
+    n = f"{i['buyers']:.0f} ostajaa" if i["buyers"] is not None else f"{i['buys'] + i['sells']:.0f} kauppaa"
+    return f"{i['name']} · {age_txt(i['age'])} · likv. {big(i['liq'])} · arvo {big(i['fdv'])} · {n} (1h)"
+
+
 def report(allp, passed, sent, rej, errs, last):
-    lines = ["🧪 Meemitutka (GitHub-skanneri)", f"Haettu {len(allp)} poolia Solanalta, {len(passed)} läpäisi lukuihin perustuvat suodattimet."]
+    c = CFG
+    lines = ["🧪 MEEMITUTKA – tilanne", f"Tarkistettu {len(allp)} uutta Solana-kolikkoa.",
+             f"Hälytyksen arvoisia: {len(passed)}"]
     if errs:
         lines.append("⚠ Hakuvirheet: " + "; ".join(sorted(set(errs))[:3]))
     if sent:
-        lines += ["", "Hälytetyt tällä ajolla / läpäisseet:"] + [f"• {i['name']} ({age_txt(i['age'])}, liq {big(i['liq'])}) {i['mint']}" for i in sent]
+        lines += ["", "✅ Hälytetty tällä ajolla:"] + [f"• {one_line(i)}" for i in sent]
     if rej:
-        lines += ["", "Hylätty turvatarkistuksessa:"] + [f"• {i['name']}: {why}" for i, why in rej]
-    cnt = {}
+        lines += ["", "🚫 Hylätty turvatarkistuksessa:"] + [f"• {i['name']}: {why}" for i, why in rej]
+    cnt, near = {}, []
     for i in allp:
-        for w in evaluate(i):
-            k = "".join("#" if ch.isdigit() else ch for ch in w)[:40]
-            cnt[k] = cnt.get(k, 0) + 1
+        r = reasons(i)
+        for w in r:
+            cnt[w] = cnt.get(w, 0) + 1
+        if 0 < len(r) <= 2 and "liian uusi" not in r and "liian vanha" not in r:
+            near.append((len(r), -i["liq"], i, r))
     if cnt:
-        lines += ["", "Yleisimmät hylkäyssyyt:"] + [f"• {k}: {n} kpl" for k, n in sorted(cnt.items(), key=lambda kv: -kv[1])[:5]]
+        lines += ["", "Miksi kolikot putosivat pois (yksi kolikko voi olla useassa):"]
+        lines += [f"• {k}: {n} kpl" for k, n in sorted(cnt.items(), key=lambda kv: -kv[1])[:6]]
+    if near:
+        near.sort(key=lambda x: (x[0], x[1]))
+        lines += ["", "👀 Melkein läpi (puuttui vain tämä):"]
+        for _, _, i, r in near[:4]:
+            lines += [f"• {one_line(i)}", f"   ✗ {', '.join(r)}"]
     if last:
-        lines += ["", "Viimeisimmät hälytykset:"] + [f"• {x['name']} {x['mint']}" for x in last[:5]]
-    c = CFG
-    lines += ["", f"Rajat: likviditeetti väh. {c['min_liq'] / 1000:.0f}k $, ikä väh. {c['min_age']:.0f} min, ostajia 1h väh. {c['min_buyers']:.0f}, 1h nousu enintään {c['max_h1']:.0f} %."]
+        lines += ["", "Viimeisimmät hälytykset:"] + [f"• {x['name']}" for x in last[:5]]
+    lines += ["", "Nykyiset rajat:",
+              f"• likviditeetti vähintään {c['min_liq'] / 1000:.0f}k $",
+              f"• arvo (FDV) {c['min_fdv'] / 1000:.0f}k–{c['max_fdv'] / 1e6:.0f} milj. $",
+              f"• ikä vähintään {c['min_age']:.0f} min, enintään {c['max_age'] / 60:.0f} h",
+              f"• ostajia 1h vähintään {c['min_buyers']:.0f}",
+              f"• nousu 1h enintään {c['max_h1']:.0f} %"]
     return "\n".join(lines)
 
 
